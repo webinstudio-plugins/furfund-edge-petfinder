@@ -1,5 +1,5 @@
 import { clamp } from './gbdt'
-import { extractRgb128FromSource, predictModel2FromRgb128 } from './model2Vision'
+import { extractRgb128FromSource, predictModel2FromRgb128, rgb128FromRgba } from './model2Vision'
 import type { Model2Bundle } from './types'
 
 type Recipe = {
@@ -19,9 +19,9 @@ type Recipe = {
 
 const recipes: Recipe[] = [
   {
-    name: 'Portrait Bokeh Close-Up', aspect: '1:1', scale: 0.64, centerY: 0.47,
-    lift: 0.24, contrast: 0.15, vibrance: 0.26, desaturate: 0.2,
-    bokeh: 0.55, vignette: 0.05, warmth: 19, clarity: 0.46,
+    name: 'Portrait Bokeh Close-Up', aspect: '1:1', scale: 0.53, centerY: 0.42,
+    lift: 0.15, contrast: 0.12, vibrance: 0.14, desaturate: 0.2,
+    bokeh: 0.5, vignette: 0.04, warmth: 14, clarity: 0.5,
   },
   {
     name: 'Eye-Level Tight Frame', aspect: '1:1', scale: 0.6, centerY: 0.43,
@@ -34,9 +34,9 @@ const recipes: Recipe[] = [
     bokeh: 0.55, vignette: 0.02, warmth: 13, clarity: 0.5,
   },
   {
-    name: 'Golden-Hour Studio', aspect: '1:1', scale: 0.9, centerY: 0.5,
-    lift: 0.17, contrast: 0.19, vibrance: 0.18, desaturate: 0.18,
-    bokeh: 0.36, vignette: 0.03, warmth: 18, clarity: 0.5,
+    name: 'Golden-Hour Studio', aspect: '1:1', scale: 0.96, centerY: 0.5,
+    lift: 0.15, contrast: 0.15, vibrance: 0.12, desaturate: 0.18,
+    bokeh: 0.4, vignette: 0.035, warmth: 19, clarity: 0.5,
   },
   {
     name: 'Crisp Natural Clarity', aspect: '1:1', scale: 0.84, centerY: 0.48,
@@ -75,10 +75,12 @@ export function portraitCrop(w: number, h: number, aspect: number, scale: number
 }
 
 function renderPortrait(img: HTMLImageElement, recipe: Recipe, width: number, height: number) {
+  // Model 2 stretches even a 4:5 crop to a square. Keep the same source frame at both sizes.
+  const aspect = recipe.aspect === '4:5' ? 4 / 5 : 1
   const frame = portraitCrop(
     img.naturalWidth,
     img.naturalHeight,
-    width / height,
+    aspect,
     recipe.scale,
     recipe.centerY,
   )
@@ -90,25 +92,40 @@ function renderPortrait(img: HTMLImageElement, recipe: Recipe, width: number, he
   ctx.drawImage(img, frame.x, frame.y, frame.width, frame.height, 0, 0, width, height)
   const src = ctx.getImageData(0, 0, width, height).data
   // A downsampled copy provides soft focus at a consistent radius without transparent edge halos.
-  const soft = canvasOfSize(64, Math.round(64 * height / width))
-  const blur = soft.getContext('2d')!
-  blur.imageSmoothingQuality = 'high'
+  const soft = canvasOfSize(64, 64 / aspect)
+  const blur = soft.getContext('2d', { willReadFrequently: true })!
+  blur.imageSmoothingQuality = 'medium'
   blur.drawImage(canvas, 0, 0, soft.width, soft.height)
   ctx.drawImage(soft, 0, 0, width, height)
   // Reuse the soft layer as the output buffer. Only the sharp layer needs neighbors.
   const pixels = ctx.getImageData(0, 0, width, height)
-  const dst = pixels.data
-  const radius = Math.max(1, Math.round(width / 540))
-  const dx = 4 * radius,
-    dy = dx * width
-  // A one-pixel preview kernel covers more of the photo than the full-size mask.
-  const clarity = recipe.clarity * Math.min(1, width / 540)
+  applyPortraitEffects(src, pixels, recipe)
+  return { ctx, pixels }
+}
+
+function neighborMean(src: Uint8ClampedArray, i: number, dx: number, dy: number) {
+  return (src[i - dx] + src[i + dx] + src[i - dy] + src[i + dy]) / 4
+}
+
+export function applyPortraitEffects(
+  src: Uint8ClampedArray,
+  pixels: Pick<ImageData, 'width' | 'height' | 'data'>,
+  recipe: Recipe,
+) {
+  const { width, height, data: dst } = pixels
+  // One model pixel along each axis, plus a half-pixel tap for fine fur at export size.
+  const dx = 4 * Math.max(1, Math.round(width / 128))
+  const dy = 4 * width * Math.max(1, Math.round(height / 128))
+  const fineX = 4 * Math.max(1, Math.round(width / 256))
+  const fineY = 4 * width * Math.max(1, Math.round(height / 256))
   for (let y = 0; y < height; y++) {
-    const v = 2 * (y + 0.5) / height - 0.92
+    const v = 2 * (y + 0.5) / height - 1
     for (let x = 0; x < width; x++) {
       const i = (y * width + x) * 4
       const u = 2 * (x + 0.5) / width - 1
-      const t = clamp((u * u + v * v - 0.1) / 1.05, 0, 1)
+      const r2 = u * u + v * v
+      // The corners of Model 2's central half-frame are at squared radius 0.5.
+      const t = clamp((r2 - 0.5) / 0.55, 0, 1)
       const edge = t * t * (3 - 2 * t)
       const focus = 1 - edge
       const mix = edge * recipe.bokeh
@@ -127,10 +144,13 @@ function renderPortrait(img: HTMLImageElement, recipe: Recipe, width: number, he
       const chroma = (peak - Math.min(r, g, b)) / 255
       const sat = recipe.vibrance * focus * (1 - chroma) * headroom - recipe.desaturate * edge
       let detail = 0
-      if (x >= radius && x < width - radius && y >= radius && y < height - radius) {
+      if (r2 < 0.5) {
         // Use green as a luminance proxy and apply the same bounded detail to all channels.
-        const low = (src[i - dx + 1] + src[i + dx + 1] + src[i - dy + 1] + src[i + dy + 1]) / 4
-        detail = clarity * focus * clamp(src[i + 1] - low, -18, 18)
+        const low = neighborMean(src, i + 1, dx, dy)
+        const fine = dx === fineX && dy === fineY ? low : neighborMean(src, i + 1, fineX, fineY)
+        const center = (1 - r2 / 0.5) ** 2
+        const residual = src[i + 1] - (0.7 * low + 0.3 * fine)
+        detail = recipe.clarity * center * headroom * clamp(residual, -14, 14)
       }
       const shift = tone + detail
       dst[i] = r + shift + sat * (r - lum) + warm
@@ -138,8 +158,6 @@ function renderPortrait(img: HTMLImageElement, recipe: Recipe, width: number, he
       dst[i + 2] = b + shift + sat * (b - lum) - warm * 0.56
     }
   }
-  ctx.putImageData(pixels, 0, 0)
-  return canvas
 }
 
 export function searchPortraitRecipes(bundle: Model2Bundle, previewRgb: (recipe: Recipe) => Uint8Array) {
@@ -166,12 +184,13 @@ export function searchPortraitRecipes(bundle: Model2Bundle, previewRgb: (recipe:
 }
 
 export function enhancePortraitCanvas(img: HTMLImageElement, bundle: Model2Bundle) {
-  const { winner, candidateScores, searchLatencyMs } = searchPortraitRecipes(bundle, (recipe) => {
-    const preview = renderPortrait(img, recipe, 192, recipe.aspect === '4:5' ? 240 : 192)
-    return extractRgb128FromSource(preview, preview.width, preview.height)
-  })
+  const { winner, candidateScores, searchLatencyMs } = searchPortraitRecipes(bundle, (recipe) =>
+    rgb128FromRgba(renderPortrait(img, recipe, 128, 128).pixels.data),
+  )
   const { recipe, width, height } = winner
-  const enhancedCanvas = renderPortrait(img, recipe, width, height)
+  const { ctx, pixels } = renderPortrait(img, recipe, width, height)
+  ctx.putImageData(pixels, 0, 0)
+  const enhancedCanvas = ctx.canvas
   return {
     recipeName: recipe.name,
     candidatesEvaluated: candidateScores.length,

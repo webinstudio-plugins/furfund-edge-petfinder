@@ -190,11 +190,14 @@ export function extractRgb128FromSource(
 ) {
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = 128
-  const ctx = canvas.getContext('2d')!
-  ctx.imageSmoothingQuality = 'high'
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
+  ctx.imageSmoothingQuality = 'medium'
   ctx.drawImage(source, 0, 0, 128, 128)
-  const rgba = ctx.getImageData(0, 0, 128, 128).data,
-    rgb = new Uint8Array(N * 3)
+  return rgb128FromRgba(ctx.getImageData(0, 0, 128, 128).data)
+}
+
+export function rgb128FromRgba(rgba: Uint8ClampedArray) {
+  const rgb = new Uint8Array(N * 3)
   for (let i = 0; i < N; i++) for (let c = 0; c < 3; c++) rgb[3 * i + c] = rgba[4 * i + c]
   return rgb
 }
