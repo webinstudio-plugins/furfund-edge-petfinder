@@ -110,3 +110,7 @@ Open the printed local URL for the full 4-workspace app, or append `?embed=1` to
 - **Licensing:**
   - Source code (`src/`, `tests/`, `scripts/`, `notebooks/`, build configuration) is released under the **MIT License** (see `LICENSE`).
   - Written documentation, editorial analysis, and validation charts are released under **CC BY 4.0** (Creative Commons Attribution 4.0 International).
+
+## Walkthrough Video
+
+https://youtu.be/OjxiuP2D0yM
