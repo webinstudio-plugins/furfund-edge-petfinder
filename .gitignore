@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.cache/
+*.tsbuildinfo
+.env
+.env.*
+.DS_Store
+Thumbs.db
+data/
+*.csv
+*.zip
+qa_screenshots/
+__pycache__/
+*.pyc
