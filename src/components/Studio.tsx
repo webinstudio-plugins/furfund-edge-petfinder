@@ -28,7 +28,7 @@ async function processPhoto(src: string, bundle: Model2Bundle) {
   const { naturalWidth: w, naturalHeight: h } = image
   const rgb = extractRgb128FromSource(image, w, h)
   const before = predictModel2FromRgb128(rgb, w, h, bundle)
-  const edit = enhancePortraitCanvas(image)
+  const edit = enhancePortraitCanvas(image, bundle)
   const after = predictModel2FromRgb128(edit.rgb128, edit.width, edit.height, bundle)
   return {
     before,
@@ -36,7 +36,6 @@ async function processPhoto(src: string, bundle: Model2Bundle) {
     src,
     edit,
     hash: computeSimplePHash(rgb),
-    enhanced: edit.enhancedCanvas.toDataURL('image/jpeg', 0.95),
   }
 }
 type Portrait = Awaited<ReturnType<typeof processPhoto>>
@@ -76,9 +75,9 @@ function Scores({ photo: p }: { photo: Portrait }) {
       <SectionTitle
         icon={ChartNoAxesColumn}
         tag={
-          <span title="Enhanced image inference time" className="time">
+          <span title="Time to render and score preview recipes" className="time">
             <Clock3 size={13} />
-            {p.after.latencyMs.toFixed(1)} ms
+            {p.edit.candidatesEvaluated} recipes · {p.edit.searchLatencyMs.toFixed(0)} ms
           </span>
         }
       >
@@ -91,6 +90,9 @@ function Scores({ photo: p }: { photo: Portrait }) {
           <ArrowRight size={22} />
         </div>
         <Gauge result={p.after} after />
+      </div>
+      <div className="recipe">
+        ML-selected: {p.edit.recipeName} (best of {p.edit.candidatesEvaluated})
       </div>
       <div className="rank">
         Percentile{' '}
@@ -361,7 +363,11 @@ export function Studio({
                   <ArrowRight size={19} />
                 </span>
                 <figure>
-                  <img src={photo.enhanced} alt={'Enhanced portrait of ' + name} />
+                  <div
+                    role="img"
+                    aria-label={'Enhanced portrait of ' + name}
+                    ref={(el) => el?.replaceChildren(photo.edit.enhancedCanvas)}
+                  />
                   <figcaption>
                     <Sparkles size={14} />
                     PawStudio Enhanced

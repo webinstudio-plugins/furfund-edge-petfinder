@@ -2,16 +2,43 @@ import { clamp, dotProduct, evalFlatTrees, sigmoid, standardize } from './gbdt'
 import type { Model2Bundle, Target, VisionPrediction } from './types'
 
 const N = 128 * 128
-const mean = (x: number[]) => x.reduce((a, b) => a + b, 0) / x.length
-function std(x: number[]) {
-  const m = mean(x)
-  return Math.sqrt(x.reduce((sum, v) => sum + (v - m) ** 2, 0) / x.length)
+function mean(x: ArrayLike<number>) {
+  let sum = 0
+  for (let i = 0; i < x.length; i++) sum += x[i]
+  return sum / x.length
+}
+function std(x: ArrayLike<number>, m = mean(x)) {
+  let sum = 0
+  for (let i = 0; i < x.length; i++) sum += (x[i] - m) ** 2
+  return Math.sqrt(sum / x.length)
 }
 export function linearQuantile(sorted: Float64Array | number[], p: number) {
   const i = p * (sorted.length - 1),
     lo = Math.floor(i),
     frac = i - lo
   return sorted[lo] * (1 - frac) + sorted[Math.min(lo + 1, sorted.length - 1)] * frac
+}
+// Luminance and gradient are in [0, 1]. Group by range, then sort only the
+// buckets containing the interpolation endpoints. Keep every value at float64.
+function imageQuantiles(values: Float64Array, fractions: number[]) {
+  const offsets = new Uint32Array(258) // bins 0…256 plus an end offset
+  for (let i = 0; i < values.length; i++) offsets[Math.floor(values[i] * 256)]++
+  for (let i = 1; i < offsets.length; i++) offsets[i] += offsets[i - 1]
+  const grouped = new Float64Array(values.length)
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i]
+    grouped[--offsets[Math.floor(v * 256)]] = v
+  }
+  // Filling backwards turns cumulative counts into starting offsets.
+  return fractions.map((p) => {
+    const lo = Math.floor(p * (values.length - 1))
+    let bucket = 0
+    while (offsets[bucket + 1] <= lo) bucket++
+    const start = offsets[bucket]
+    while (offsets[bucket + 1] <= lo + 1) bucket++
+    grouped.subarray(start, offsets[bucket + 1]).sort()
+    return linearQuantile(grouped, p)
+  })
 }
 function luminance(rgb: Uint8Array) {
   if (rgb.length !== N * 3) throw new Error('Expected a 128 × 128 RGB image')
@@ -25,17 +52,21 @@ const ratio = (a: number, b: number) => (a + 1e-4) / (b + 1e-4)
 
 export function extractVision42FromRgb128(rgb: Uint8Array, origW: number, origH: number): number[] {
   const Y = luminance(rgb)
-  const yc: number[] = [],
-    yb: number[] = [],
-    frame: number[] = [],
-    satC: number[] = [],
-    satB: number[] = []
-  const lc: number[] = [],
-    lb: number[] = [],
-    gc: number[] = [],
-    gb: number[] = []
+  const centerSize = 64 * 64,
+    borderSize = N - centerSize
+  const frame: number[] = []
+  const satC = new Float64Array(centerSize)
   const lap = new Float64Array(126 * 126),
-    grad = new Float64Array(lap.length)
+    grad = new Float64Array(lap.length),
+    lc = new Float64Array(centerSize),
+    lb = new Float64Array(lap.length - centerSize)
+  let yc = 0,
+    yb = 0,
+    satB = 0,
+    gc = 0,
+    gb = 0,
+    centerIndex = 0,
+    borderIndex = 0
   const rows: number[] = Array(127).fill(0),
     cols: number[] = Array(127).fill(0)
   const quadsY = [0, 0, 0, 0],
@@ -59,8 +90,8 @@ export function extractVision42FromRgb128(rgb: Uint8Array, origW: number, origH:
     const q = 2 * Number(r >= 64) + Number(c >= 64) // full-image coordinates, also splits the interior into 63²
     if (y < 0.08) dark++
     if (y > 0.94) bright++
-    if (inside) yc.push(y)
-    else yb.push(y)
+    if (inside) yc += y
+    else yb += y
     if (third) thirdY += y
     if (r < 4 || r >= 124 || c < 4 || c >= 124) frame.push(y)
     quadsY[q] += y
@@ -76,66 +107,66 @@ export function extractVision42FromRgb128(rgb: Uint8Array, origW: number, origH:
     sums[1] += G
     sums[2] += B
     const sat = (max - Math.min(R, G, B)) / (max + 1e-6)
-    if (inside) satC.push(sat)
-    else satB.push(sat)
+    if (inside) satC[centerIndex] = sat
+    else satB += sat
     if (!r || !c || r === 127 || c === 127) continue
     const l = Math.abs(4 * y - Y[i - 128] - Y[i + 128] - Y[i - 1] - Y[i + 1])
     const g = 0.25 * (Math.abs(Y[i + 1] - Y[i - 1]) + Math.abs(Y[i + 128] - Y[i - 128]))
     lap[k] = l
     grad[k++] = g
     if (inside) {
-      lc.push(l)
-      gc.push(g)
+      lc[centerIndex++] = l
+      gc += g
     } else {
-      lb.push(l)
-      gb.push(g)
+      lb[borderIndex++] = l
+      gb += g
     }
     if (third) thirdL += l
     quadsL[q] += l
     if (g > 0.12) high++
     if (l > 0.15) fine++
   }
-  const pixels = Array.from(Y),
-    laps = Array.from(lap)
-  const avg = mean(pixels),
-    lapAvg = mean(laps),
+  const avg = mean(Y),
+    lumStd = std(Y, avg),
+    lapAvg = mean(lap),
     frameAvg = mean(frame)
-  const sorted = Y.sort(),
-    lo = linearQuantile(sorted, 0.1),
-    hi = linearQuantile(sorted, 0.9)
+  const [lo, median, hi] = imageQuantiles(Y, [0.1, 0.5, 0.9])
   const [red, green, blue] = center.map((v, i) => (v + border[i]) / N)
-  const colorDist = Math.hypot(...center.map((v, i) => v / yc.length - border[i] / yb.length))
+  const colorDist = Math.hypot(...center.map((v, i) => v / centerSize - border[i] / borderSize))
+  const lapCenter = mean(lc),
+    lapBorder = mean(lb),
+    satCenter = mean(satC)
   const area = 42 * 42
   return [
     avg,
-    std(pixels),
+    lumStd,
     lo,
-    linearQuantile(sorted, 0.5),
+    median,
     hi,
     hi - lo,
     dark / N,
     bright / N,
-    mean(yc),
-    mean(yc) - mean(yb),
+    yc / centerSize,
+    yc / centerSize - yb / borderSize,
     lapAvg,
-    std(laps),
-    mean(lc),
-    std(lc),
-    mean(lb),
-    std(lb),
-    ratio(mean(lc), mean(lb)),
-    mean(gc),
-    mean(gb),
-    linearQuantile(grad.sort(), 0.9),
+    std(lap, lapAvg),
+    lapCenter,
+    std(lc, lapCenter),
+    lapBorder,
+    std(lb, lapBorder),
+    ratio(lapCenter, lapBorder),
+    gc / lc.length,
+    gb / lb.length,
+    imageQuantiles(grad, [0.9])[0],
     high / k,
     seam(rows),
     seam(cols),
     frame.filter((y) => Math.abs(y - frameAvg) < 0.03).length / frame.length,
     fine / k,
-    mean(satC),
-    std(satC),
-    mean(satB),
-    mean(satC) - mean(satB),
+    satCenter,
+    std(satC, satCenter),
+    satB / borderSize,
+    satCenter - satB / borderSize,
     red - blue,
     green - 0.5 * (red + blue),
     red,

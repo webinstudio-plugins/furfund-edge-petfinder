@@ -1,73 +1,193 @@
 import { clamp } from './gbdt'
-import { extractRgb128FromSource, extractVision42FromRgb128 } from './model2Vision'
+import { extractRgb128FromSource, predictModel2FromRgb128 } from './model2Vision'
+import type { Model2Bundle } from './types'
 
-type Options = { cropZoom?: number; warmth?: number; exposureBoost?: number; clarity?: number }
-function square(size: number) {
-  const c = document.createElement('canvas')
-  c.width = c.height = size
-  return c
+type Recipe = {
+  name: string
+  aspect: '1:1' | '4:5'
+  scale: number
+  centerY: number
+  lift: number
+  contrast: number
+  vibrance: number
+  desaturate: number
+  bokeh: number
+  vignette: number
+  warmth: number
+  clarity: number
 }
-export function enhancePortraitCanvas(img: HTMLImageElement, options: Options = {}) {
-  const w = img.naturalWidth,
-    h = img.naturalHeight
-  const f = extractVision42FromRgb128(extractRgb128FromSource(img, w, h), w, h)
-  const dim = f[8] < 0.4 || f[0] < 0.42
-  const zoom = clamp(options.cropZoom ?? (dim ? 1.5 : 1.12), 1, 3)
-  const exposure = clamp(options.exposureBoost ?? clamp((0.57 - f[8]) * 1.8, 0.035, 0.52), -0.5, 0.6)
-  const warmth = clamp(options.warmth ?? clamp(14 - 55 * f[29], 3, 16), -30, 30)
-  const contrast = clamp(0.64 - f[5], 0.035, 0.14)
-  const clarity = clamp(options.clarity ?? (f[12] < 0.05 ? 0.72 : 0.48), 0, 1.5)
-  const n = Math.min(1080, Math.max(256, Math.round(Math.min(w, h) / zoom))),
-    enhancedCanvas = square(n),
-    ctx = enhancedCanvas.getContext('2d')!
-  const side = Math.min(w, h) / zoom
+
+const recipes: Recipe[] = [
+  {
+    name: 'Portrait Bokeh Close-Up', aspect: '1:1', scale: 0.64, centerY: 0.47,
+    lift: 0.24, contrast: 0.15, vibrance: 0.26, desaturate: 0.2,
+    bokeh: 0.55, vignette: 0.05, warmth: 19, clarity: 0.46,
+  },
+  {
+    name: 'Eye-Level Tight Frame', aspect: '1:1', scale: 0.6, centerY: 0.43,
+    lift: 0.13, contrast: 0.21, vibrance: 0.17, desaturate: 0.2,
+    bokeh: 0.36, vignette: 0.035, warmth: 13, clarity: 0.68,
+  },
+  {
+    name: 'Low-Light Kennel Rescue', aspect: '1:1', scale: 0.72, centerY: 0.48,
+    lift: 0.32, contrast: 0.18, vibrance: 0.12, desaturate: 0.12,
+    bokeh: 0.55, vignette: 0.02, warmth: 13, clarity: 0.5,
+  },
+  {
+    name: 'Golden-Hour Studio', aspect: '1:1', scale: 0.9, centerY: 0.5,
+    lift: 0.17, contrast: 0.19, vibrance: 0.18, desaturate: 0.18,
+    bokeh: 0.36, vignette: 0.03, warmth: 18, clarity: 0.5,
+  },
+  {
+    name: 'Crisp Natural Clarity', aspect: '1:1', scale: 0.84, centerY: 0.48,
+    lift: 0.1, contrast: 0.1, vibrance: 0.07, desaturate: 0.06,
+    bokeh: 0.25, vignette: 0.02, warmth: 6, clarity: 0.8,
+  },
+  {
+    name: 'Vivid Subject Pop', aspect: '1:1', scale: 0.68, centerY: 0.49,
+    lift: 0.18, contrast: 0.13, vibrance: 0.31, desaturate: 0.23,
+    bokeh: 0.55, vignette: 0.045, warmth: 16, clarity: 0.55,
+  },
+  {
+    name: 'Soft Editorial 4:5', aspect: '4:5', scale: 0.88, centerY: 0.48,
+    lift: 0.21, contrast: 0.08, vibrance: 0.1, desaturate: 0.15,
+    bokeh: 0.75, vignette: 0.035, warmth: 12, clarity: 0.4,
+  },
+  {
+    name: 'Gentle Polish', aspect: '1:1', scale: 0.92, centerY: 0.5,
+    lift: 0.08, contrast: 0.06, vibrance: 0.06, desaturate: 0.05,
+    bokeh: 0.18, vignette: 0.015, warmth: 5, clarity: 0.32,
+  },
+]
+
+function canvasOfSize(width: number, height: number) {
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  return canvas
+}
+
+// Use a fraction of the largest inscribed frame, even on landscape uploads.
+export function portraitCrop(w: number, h: number, aspect: number, scale: number, centerY: number) {
+  const height = Math.min(h, w / aspect) * scale
+  const width = height * aspect
+  return { x: (w - width) / 2, y: clamp(centerY * h - height / 2, 0, h - height), width, height }
+}
+
+function renderPortrait(img: HTMLImageElement, recipe: Recipe, width: number, height: number) {
+  const frame = portraitCrop(
+    img.naturalWidth,
+    img.naturalHeight,
+    width / height,
+    recipe.scale,
+    recipe.centerY,
+  )
+  const canvas = canvasOfSize(width, height)
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })!
   ctx.imageSmoothingQuality = 'high'
   ctx.fillStyle = '#FAF6EE'
-  ctx.fillRect(0, 0, n, n)
-  ctx.drawImage(img, (w - side) / 2, (h - side) / 2, side, side, 0, 0, n, n)
-  const pixels = ctx.getImageData(0, 0, n, n),
-    dst = pixels.data
-  // A tone curve lifts shadows while keeping white and black endpoints stable.
-  const curve = Array.from({ length: 256 }, (_, i) => {
-    const v = (i / 255) ** (1 - exposure)
-    return 255 * (v + contrast * (v - 0.45) * 4 * v * (1 - v))
-  })
-  for (let i = 0; i < dst.length; i += 4) {
-    const mid = 1 - Math.abs(curve[dst[i + 1]] / 127.5 - 1)
-    dst[i] = curve[dst[i]] + mid * warmth
-    dst[i + 1] = curve[dst[i + 1]] + mid * warmth * 0.23
-    dst[i + 2] = curve[dst[i + 2]] - mid * warmth * 0.56
-  }
-  const src = dst.slice(),
-    stride = n * 4
-  for (let y = 1; y < n - 1; y++)
-    for (let x = 1; x < n - 1; x++) {
-      for (let c = 0; c < 3; c++) {
-        const i = y * stride + x * 4 + c
-        const blur =
-          (4 * src[i] +
-            2 * (src[i - 4] + src[i + 4] + src[i - stride] + src[i + stride]) +
-            src[i - stride - 4] +
-            src[i - stride + 4] +
-            src[i + stride - 4] +
-            src[i + stride + 4]) /
-          16
-        dst[i] = src[i] + clarity * (src[i] - blur)
+  ctx.fillRect(0, 0, width, height)
+  ctx.drawImage(img, frame.x, frame.y, frame.width, frame.height, 0, 0, width, height)
+  const src = ctx.getImageData(0, 0, width, height).data
+  // A downsampled copy provides soft focus at a consistent radius without transparent edge halos.
+  const soft = canvasOfSize(64, Math.round(64 * height / width))
+  const blur = soft.getContext('2d')!
+  blur.imageSmoothingQuality = 'high'
+  blur.drawImage(canvas, 0, 0, soft.width, soft.height)
+  ctx.drawImage(soft, 0, 0, width, height)
+  // Reuse the soft layer as the output buffer. Only the sharp layer needs neighbors.
+  const pixels = ctx.getImageData(0, 0, width, height)
+  const dst = pixels.data
+  const radius = Math.max(1, Math.round(width / 540))
+  const dx = 4 * radius,
+    dy = dx * width
+  // A one-pixel preview kernel covers more of the photo than the full-size mask.
+  const clarity = recipe.clarity * Math.min(1, width / 540)
+  for (let y = 0; y < height; y++) {
+    const v = 2 * (y + 0.5) / height - 0.92
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4
+      const u = 2 * (x + 0.5) / width - 1
+      const t = clamp((u * u + v * v - 0.1) / 1.05, 0, 1)
+      const edge = t * t * (3 - 2 * t)
+      const focus = 1 - edge
+      const mix = edge * recipe.bokeh
+      const r = src[i] + mix * (dst[i] - src[i])
+      const g = src[i + 1] + mix * (dst[i + 1] - src[i + 1])
+      const b = src[i + 2] + mix * (dst[i + 2] - src[i + 2])
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b
+      const l = lum / 255
+      // Roll off the adjustments before the brightest channel clips.
+      const peak = Math.max(r, g, b)
+      const headroom = Math.min(1, (255 - peak) / 80)
+      const mid = 4 * l * (1 - l) * headroom
+      const lift = recipe.lift * (0.18 + 0.82 * focus) * (1 - l)
+      const tone = 255 * mid * (lift + recipe.contrast * (l - 0.5)) - lum * recipe.vignette * edge
+      const warm = recipe.warmth * mid * (0.15 + focus)
+      const chroma = (peak - Math.min(r, g, b)) / 255
+      const sat = recipe.vibrance * focus * (1 - chroma) * headroom - recipe.desaturate * edge
+      let detail = 0
+      if (x >= radius && x < width - radius && y >= radius && y < height - radius) {
+        // Use green as a luminance proxy and apply the same bounded detail to all channels.
+        const low = (src[i - dx + 1] + src[i + dx + 1] + src[i - dy + 1] + src[i + dy + 1]) / 4
+        detail = clarity * focus * clamp(src[i + 1] - low, -18, 18)
       }
+      const shift = tone + detail
+      dst[i] = r + shift + sat * (r - lum) + warm
+      dst[i + 1] = g + shift + sat * (g - lum) + warm * 0.5
+      dst[i + 2] = b + shift + sat * (b - lum) - warm * 0.56
     }
+  }
   ctx.putImageData(pixels, 0, 0)
-  const appliedFixes = [
-    'Square crop',
-    exposure >= 0 ? 'Shadow lift' : 'Exposure cut',
-    warmth >= 0 ? 'Golden warmth' : 'Cool tones',
-    'Clarity',
-  ]
+  return canvas
+}
+
+export function searchPortraitRecipes(bundle: Model2Bundle, previewRgb: (recipe: Recipe) => Uint8Array) {
+  const start = performance.now()
+  const candidates = recipes.map((recipe) => {
+    const portrait = recipe.aspect === '4:5'
+    const width = portrait ? 960 : 1080
+    const height = portrait ? 1200 : 1080
+    // Model 2 uses aspect and megapixels, so describe the planned export.
+    const { pawpularity } = predictModel2FromRgb128(previewRgb(recipe), width, height, bundle)
+    return { recipe, width, height, pawpularity }
+  })
+  const winner = candidates.reduce((best, next) =>
+    next.pawpularity > best.pawpularity ? next : best,
+  )
   return {
+    winner,
+    searchLatencyMs: performance.now() - start,
+    candidateScores: candidates.map(({ recipe, pawpularity }) => ({
+      recipeName: recipe.name,
+      pawpularity,
+    })),
+  }
+}
+
+export function enhancePortraitCanvas(img: HTMLImageElement, bundle: Model2Bundle) {
+  const { winner, candidateScores, searchLatencyMs } = searchPortraitRecipes(bundle, (recipe) => {
+    const preview = renderPortrait(img, recipe, 192, recipe.aspect === '4:5' ? 240 : 192)
+    return extractRgb128FromSource(preview, preview.width, preview.height)
+  })
+  const { recipe, width, height } = winner
+  const enhancedCanvas = renderPortrait(img, recipe, width, height)
+  return {
+    recipeName: recipe.name,
+    candidatesEvaluated: candidateScores.length,
+    candidateScores,
+    searchLatencyMs,
     enhancedCanvas,
-    rgb128: extractRgb128FromSource(enhancedCanvas, n, n),
-    width: n,
-    height: n,
-    appliedFixes,
+    rgb128: extractRgb128FromSource(enhancedCanvas, width, height),
+    width,
+    height,
+    appliedFixes: [
+      recipe.aspect === '4:5' ? '4:5 portrait' : 'Square crop',
+      'Shadow lift',
+      'Warm balance',
+      'Center clarity',
+      recipe.bokeh >= 0.5 ? 'Soft bokeh' : 'Soft edges',
+    ],
   }
 }
 
@@ -81,7 +201,7 @@ export type CardMeta = {
   stateLabel: string
 }
 export function renderDownloadableCareCard(enhancedCanvas: HTMLCanvasElement, m: CardMeta) {
-  const canvas = square(1080),
+  const canvas = canvasOfSize(1080, 1080),
     ctx = canvas.getContext('2d')!
   const ink = '#1F1A17',
     cream = '#FAF6EE',
@@ -118,7 +238,9 @@ export function renderDownloadableCareCard(enhancedCanvas: HTMLCanvasElement, m:
   ctx.beginPath()
   ctx.roundRect(60, 130, 960, 634, 32)
   ctx.clip()
-  ctx.drawImage(enhancedCanvas, 60, 0, 960, 960)
+  const crop = portraitCrop(enhancedCanvas.width, enhancedCanvas.height, 960 / 634, 1, 0.5)
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(enhancedCanvas, crop.x, crop.y, crop.width, crop.height, 60, 130, 960, 634)
   const gradient = ctx.createLinearGradient(0, 510, 0, 764)
   gradient.addColorStop(0, 'transparent')
   gradient.addColorStop(1, 'rgba(24,14,6,.85)')

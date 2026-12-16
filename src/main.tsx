@@ -25,7 +25,7 @@ const pages = [
     icon: Camera,
     title: 'PawStudio',
     accent: 'Portrait Lab',
-    category: 'Premium Feature Award · $5K',
+    category: 'PAWSTUDIO · ON-DEVICE VISION',
     description: 'Enhance a pet photo, find its shelter twin and create a shareable care card.',
   },
   {
@@ -33,7 +33,7 @@ const pages = [
     icon: BookHeart,
     title: 'Care Gap',
     accent: 'Ledger',
-    category: 'Main Track · $20K',
+    category: 'CARE-GAP LEDGER · GROUPKFOLD ML',
     description: 'Estimate a pet’s stay and explore how changes to its listing could affect care needs.',
   },
   {
@@ -41,7 +41,7 @@ const pages = [
     icon: ShieldCheck,
     title: 'Sponsor',
     accent: 'Matching Pool',
-    category: 'Community Engagement Award · $5K',
+    category: 'SPONSOR MATCHING · ANTI-BOT GUARD',
     description: 'Test sponsor matches against live browser signals and a synthetic traffic sample.',
   },
   {
@@ -49,7 +49,7 @@ const pages = [
     icon: ChartColumn,
     title: 'Widget &',
     accent: 'Economics',
-    category: 'Budget Deployment Award · $5K',
+    category: 'PETFINDER.MY EMBED · $0/1K MAU',
     description: 'Preview a listing widget and estimate how much reaches shelters each month.',
   },
 ]
